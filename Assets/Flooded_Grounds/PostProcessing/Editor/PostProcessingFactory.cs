@@ -24,9 +24,9 @@ namespace UnityEditor.PostProcessing
         }
     }
 
-    class DoCreatePostProcessingProfile : EndNameEditAction
+    class DoCreatePostProcessingProfile : AssetCreationEndAction
     {
-        public override void Action(int instanceId, string pathName, string resourceFile)
+        public override void Action(EntityId entityId, string pathName, string resourceFile)
         {
             PostProcessingProfile profile = PostProcessingFactory.CreatePostProcessingProfileAtPath(pathName);
             ProjectWindowUtil.ShowCreatedAsset(profile);
