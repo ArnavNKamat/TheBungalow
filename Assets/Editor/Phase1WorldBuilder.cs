@@ -28,8 +28,8 @@ namespace TheBungalow.Editor
 
         // Highway runs South -> North along X = 820m (turning LEFT = turning West / -X)
         private const float HighwayX = 820f;
-        private const float HighwayStartZ = 20f;
-        private const float HighwayEndZ = 980f;
+        private const float HighwayStartZ = 0f;
+        private const float HighwayEndZ = 1000f;
         private const float HighwayWidth = 8.5f;
 
         // Hidden clearing behind the large hill (sized generously for Villa1 / Villa2 + driveway & grounds)
@@ -50,24 +50,27 @@ namespace TheBungalow.Editor
             BuildWorld();
         }
 
+        [MenuItem("TheBungalow/Phase 1/Update Hidden Forest Road (Preserve Scene)")]
+        public static void UpdateHiddenForestRoadMenu()
+        {
+            UpdateHiddenForestRoadInPlace();
+        }
+
         public static void BuildWorldBatch()
         {
             BuildWorld();
         }
 
-        public static void BuildWorld()
+        private static List<Vector2> GetForestRoadControlPoints()
         {
-            Phase1AssetConverter.ClearCache();
-            EnsureFolders();
-
-            // 1. Define continuous spline for the Forest Access Road (branching left off HighwayX at Z=300)
-            List<Vector2> roadControlPoints = new List<Vector2>
+            // Disconnected from Main_Highway (X=820): begins ~145m deep inside the forest behind a thick treeline screen
+            // so nothing is visible from the highway, while preserving the exact path around the hill to (245, 672).
+            return new List<Vector2>
             {
-                new Vector2(HighwayX - 2f, 300f),  // Connects directly to left edge of main highway
-                new Vector2(772f, 300f),           // Smooth T-junction entry
-                new Vector2(705f, 306f),           // Paved section entering light woods
-                new Vector2(620f, 322f),           // Gentle curve west
-                new Vector2(525f, 342f),           // Passing well south of the large hill's steep core
+                new Vector2(675f, 314f),           // Hidden overgrown start deep inside the forest (145m West of highway)
+                new Vector2(648f, 318f),           // Emerging gradually from forest moss & weeds
+                new Vector2(620f, 322f),           // Old cracked paved road curving west
+                new Vector2(525f, 342f),           // Passing south of the large hill's steep core
                 new Vector2(425f, 370f),           // Narrowing, cracked pavement
                 new Vector2(332f, 422f),           // Curving around the hill's south-west flank
                 new Vector2(262f, 498f),           // Transitioning to rough dirt road
@@ -75,8 +78,239 @@ namespace TheBungalow.Editor
                 new Vector2(240f, 646f),           // Approaching clearing driveway
                 new Vector2(245f, 672f)            // Meets southern edge of the clearing
             };
+        }
 
-            List<RoadSample> roadSamples = SampleCatmullRomRoad(roadControlPoints, 180);
+        /// <summary>
+        /// Updates ONLY the Forest_Access_Road and heals the former highway T-junction area (heightmap, splatmap,
+        /// 3D grass, and concealing treeline) in-place inside World_Main.unity without touching Bungalow_Exterior!
+        /// </summary>
+        public static void UpdateHiddenForestRoadInPlace()
+        {
+            Scene worldScene = SceneManager.GetActiveScene();
+            if (!worldScene.IsValid() || !worldScene.path.Replace("\\", "/").EndsWith(ScenePath))
+            {
+                if (!File.Exists(ScenePath))
+                {
+                    Debug.LogError($"[Phase1WorldBuilder] '{ScenePath}' not found.");
+                    return;
+                }
+                worldScene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+            }
+
+            Terrain terrain = UnityEngine.Object.FindAnyObjectByType<Terrain>();
+            if (terrain == null || terrain.terrainData == null)
+            {
+                Debug.LogError("[Phase1WorldBuilder] Terrain not found in World_Main.");
+                return;
+            }
+            TerrainData terrainData = terrain.terrainData;
+
+            List<RoadSample> roadSamples = SampleCatmullRomRoad(GetForestRoadControlPoints(), 170);
+            ComputeSmoothRoadElevations(roadSamples);
+
+            // 1. Heal heightmap ONLY in the eastern highway-to-forest junction corridor X=[600..845], Z=[245..365]
+            int hRes = terrainData.heightmapResolution;
+            int hx0 = Mathf.Clamp(Mathf.FloorToInt((600f / WorldSize) * (hRes - 1)), 0, hRes - 1);
+            int hx1 = Mathf.Clamp(Mathf.CeilToInt((845f / WorldSize) * (hRes - 1)), 0, hRes - 1);
+            int hz0 = Mathf.Clamp(Mathf.FloorToInt((245f / WorldSize) * (hRes - 1)), 0, hRes - 1);
+            int hz1 = Mathf.Clamp(Mathf.CeilToInt((365f / WorldSize) * (hRes - 1)), 0, hRes - 1);
+
+            int hw = hx1 - hx0 + 1;
+            int hh = hz1 - hz0 + 1;
+            float[,] subHeights = new float[hh, hw];
+            for (int dz = 0; dz < hh; dz++)
+            {
+                float wz = ((hz0 + dz) / (float)(hRes - 1)) * WorldSize;
+                for (int dx = 0; dx < hw; dx++)
+                {
+                    float wx = ((hx0 + dx) / (float)(hRes - 1)) * WorldSize;
+                    float h = EvaluateWorldHeight(wx, wz, roadSamples);
+                    subHeights[dz, dx] = Mathf.Clamp01(h / TerrainHeight);
+                }
+            }
+            terrainData.SetHeights(hx0, hz0, subHeights);
+
+            // 2. Heal terrain splatmap (alphamaps) in X=[600..845], Z=[245..365] so zero dirt/asphalt junction scar remains
+            int aRes = terrainData.alphamapResolution;
+            int ax0 = Mathf.Clamp(Mathf.FloorToInt((600f / WorldSize) * (aRes - 1)), 0, aRes - 1);
+            int ax1 = Mathf.Clamp(Mathf.CeilToInt((845f / WorldSize) * (aRes - 1)), 0, aRes - 1);
+            int az0 = Mathf.Clamp(Mathf.FloorToInt((245f / WorldSize) * (aRes - 1)), 0, aRes - 1);
+            int az1 = Mathf.Clamp(Mathf.CeilToInt((365f / WorldSize) * (aRes - 1)), 0, aRes - 1);
+
+            int aw = ax1 - ax0 + 1;
+            int ah = az1 - az0 + 1;
+            float[,,] subSplat = new float[ah, aw, 4];
+            for (int dz = 0; dz < ah; dz++)
+            {
+                float wz = ((az0 + dz) / (float)(aRes - 1)) * WorldSize;
+                for (int dx = 0; dx < aw; dx++)
+                {
+                    float wx = ((ax0 + dx) / (float)(aRes - 1)) * WorldSize;
+                    float steep = terrainData.GetSteepness(wx / WorldSize, wz / WorldSize);
+                    EvaluateSplatWeights(wx, wz, steep, roadSamples,
+                        out float wGrass, out float wDirt, out float wMoss, out float wAsphalt);
+                    subSplat[dz, dx, 0] = wGrass;
+                    subSplat[dz, dx, 1] = wDirt;
+                    subSplat[dz, dx, 2] = wMoss;
+                    subSplat[dz, dx, 3] = wAsphalt;
+                }
+            }
+            terrainData.SetAlphamaps(ax0, az0, subSplat);
+
+            // 3. Regrow continuous 3D grass across the former 90-degree highway junction & blend wild grass over the hidden trailhead
+            int dRes = terrainData.detailResolution;
+            int protoCount = terrainData.detailPrototypes.Length;
+            if (dRes > 0 && protoCount > 0)
+            {
+                int dx0 = Mathf.Clamp(Mathf.FloorToInt((600f / WorldSize) * (dRes - 1)), 0, dRes - 1);
+                int dx1 = Mathf.Clamp(Mathf.CeilToInt((845f / WorldSize) * (dRes - 1)), 0, dRes - 1);
+                int dz0 = Mathf.Clamp(Mathf.FloorToInt((245f / WorldSize) * (dRes - 1)), 0, dRes - 1);
+                int dz1 = Mathf.Clamp(Mathf.CeilToInt((365f / WorldSize) * (dRes - 1)), 0, dRes - 1);
+
+                int dw = dx1 - dx0 + 1;
+                int dh = dz1 - dz0 + 1;
+                int[][,] dMaps = new int[protoCount][,];
+                for (int p = 0; p < protoCount; p++) dMaps[p] = new int[dh, dw];
+
+                for (int dz = 0; dz < dh; dz++)
+                {
+                    int gy = dz0 + dz;
+                    float wz = (gy / (float)(dRes - 1)) * WorldSize;
+                    for (int dx = 0; dx < dw; dx++)
+                    {
+                        int gx = dx0 + dx;
+                        float wx = (gx / (float)(dRes - 1)) * WorldSize;
+
+                        float hwDist = Mathf.Abs(wx - HighwayX);
+                        if (hwDist < 5.2f) continue;
+
+                        RoadSample nr = GetNearestRoadSample(new Vector2(wx, wz), roadSamples, out float rd);
+                        // Let grass grow right over the very first sunken 3.5% tip of the forgotten road so its start vanishes in tall grass!
+                        float roadClear = nr.T < 0.035f
+                            ? 0f
+                            : Mathf.Lerp(nr.Width * 0.36f, nr.Width * 0.5f + 0.7f, Mathf.Clamp01((nr.T - 0.035f) / 0.08f));
+                        if (rd < roadClear) continue;
+
+                        float steep = terrainData.GetSteepness(wx / WorldSize, wz / WorldSize);
+                        if (steep > 46f) continue;
+
+                        float wave = Mathf.PerlinNoise(wx * 0.035f + 2.3f, wz * 0.035f + 5.7f);
+                        int totalPatches = wave > 0.55f ? 4 : 3;
+                        if (hwDist < 7.2f || (roadClear > 0f && rd < roadClear + 1.6f))
+                        {
+                            totalPatches = 1;
+                        }
+
+                        int pA = ((gx * 73 + gy * 37) & 0x7fffffff) % protoCount;
+                        int pB = (pA + 1) % protoCount;
+                        dMaps[pA][dz, dx] = (totalPatches + 1) / 2;
+                        if (totalPatches > 1) dMaps[pB][dz, dx] = totalPatches / 2;
+                    }
+                }
+
+                for (int p = 0; p < protoCount; p++)
+                {
+                    terrainData.SetDetailLayer(dx0, dz0, p, dMaps[p]);
+                }
+            }
+
+            // 4. Plant natural concealing forest trees & wild bushes across the old junction gap X=[676..805], Z=[278..338]
+            //    so a thick, unbroken treeline completely hides the forgotten forest road from Main_Highway!
+            int treeProtoCount = terrainData.treePrototypes.Length;
+            if (treeProtoCount > 0)
+            {
+                List<TreeInstance> kept = new List<TreeInstance>(terrainData.treeInstances.Length + 120);
+                foreach (TreeInstance ti in terrainData.treeInstances)
+                {
+                    float tx = ti.position.x * WorldSize;
+                    float tz = ti.position.z * WorldSize;
+                    // Re-seed the former junction corridor [672..806] x [278..338] cleanly and ensure new trailhead stays clear
+                    if (tx >= 672f && tx <= 806f && tz >= 278f && tz <= 338f) continue;
+                    RoadSample nr = GetNearestRoadSample(new Vector2(tx, tz), roadSamples, out float rd);
+                    if (rd < nr.Width * 0.5f + 5.2f) continue;
+                    kept.Add(ti);
+                }
+
+                System.Random screenRng = new System.Random(440912);
+                const float step = 8.5f;
+                for (float gx = 674f; gx <= 804f; gx += step)
+                {
+                    for (float gz = 280f; gz <= 336f; gz += step)
+                    {
+                        float x = gx + (float)(screenRng.NextDouble() - 0.5) * step * 0.90f;
+                        float z = gz + (float)(screenRng.NextDouble() - 0.5) * step * 0.90f;
+                        if (Mathf.Abs(x - HighwayX) < 13.0f) continue;
+
+                        RoadSample nr = GetNearestRoadSample(new Vector2(x, z), roadSamples, out float rd);
+                        if (rd < nr.Width * 0.5f + 5.2f) continue;
+
+                        // Dense concealing forest & bush screen at X=[678..752] right between the highway and hidden road start (675, 314),
+                        // tapering out to natural scattered roadside trees near X=[755..804] so it blends invisibly with the rest of the highway!
+                        float density = x < 748f
+                            ? 0.88f
+                            : Mathf.Lerp(0.55f, 0.16f, Mathf.InverseLerp(748f, 800f, x));
+                        if (screenRng.NextDouble() > density) continue;
+
+                        int protoIdx;
+                        double roll = screenRng.NextDouble();
+                        if (roll < 0.32 && treeProtoCount > 8) protoIdx = 8; // Extra wild bushes blocking low eye-level sightlines!
+                        else if (roll < 0.37 && treeProtoCount > 7) protoIdx = 7;
+                        else protoIdx = screenRng.Next(0, Mathf.Min(7, treeProtoCount));
+
+                        float baseScale = protoIdx <= 2 || protoIdx == 7
+                            ? Mathf.Lerp(0.60f, 0.94f, (float)screenRng.NextDouble())
+                            : Mathf.Lerp(0.80f, 1.30f, (float)screenRng.NextDouble());
+                        float yNorm = terrainData.GetInterpolatedHeight(x / WorldSize, z / WorldSize) / TerrainHeight;
+
+                        kept.Add(new TreeInstance
+                        {
+                            position = new Vector3(x / WorldSize, yNorm, z / WorldSize),
+                            prototypeIndex = protoIdx,
+                            widthScale = baseScale * Mathf.Lerp(0.92f, 1.14f, (float)screenRng.NextDouble()),
+                            heightScale = baseScale,
+                            rotation = (float)(screenRng.NextDouble() * Mathf.PI * 2.0),
+                            color = Color.Lerp(new Color(0.82f, 0.86f, 0.80f), Color.white, (float)screenRng.NextDouble()),
+                            lightmapColor = Color.white
+                        });
+                    }
+                }
+
+                terrainData.SetTreeInstances(kept.ToArray(), true);
+            }
+
+            EditorUtility.SetDirty(terrainData);
+
+            // 5. Update ForestRoad material/texture & rebuild both road meshes in-place on existing scene GameObjects
+            Material highwayMat = CreateHighwayMaterial();
+            Material forestRoadMat = CreateForestRoadMaterial();
+
+            GameObject roadsRoot = GameObject.Find("Roads");
+            if (roadsRoot == null) roadsRoot = new GameObject("Roads");
+
+            Transform oldHw = roadsRoot.transform.Find("Main_Highway");
+            if (oldHw != null) UnityEngine.Object.DestroyImmediate(oldHw.gameObject);
+            Transform oldFr = roadsRoot.transform.Find("Forest_Access_Road");
+            if (oldFr != null) UnityEngine.Object.DestroyImmediate(oldFr.gameObject);
+
+            CreateHighwayMesh(roadsRoot.transform, terrainData, highwayMat);
+            CreateForestAccessRoadMesh(roadsRoot.transform, terrainData, roadSamples, forestRoadMat);
+
+            EditorSceneManager.MarkSceneDirty(worldScene);
+            AssetDatabase.SaveAssets();
+            EditorSceneManager.SaveScene(worldScene);
+
+            Debug.Log("[Phase1WorldBuilder] Updated Forest_Access_Road in-place: disconnected from Main_Highway and concealed behind natural grass & treeline.");
+        }
+
+        public static void BuildWorld()
+        {
+            Phase1AssetConverter.ClearCache();
+            EnsureFolders();
+
+            // 1. Define continuous spline for the hidden Forest Access Road (disconnected from Main_Highway, hidden behind treeline)
+            List<Vector2> roadControlPoints = GetForestRoadControlPoints();
+
+            List<RoadSample> roadSamples = SampleCatmullRomRoad(roadControlPoints, 170);
             ComputeSmoothRoadElevations(roadSamples);
 
             // 2. Create TerrainData, heightmap, layers, splatmap
@@ -196,6 +430,12 @@ namespace TheBungalow.Editor
             float northHorizon = Mathf.InverseLerp(860f, 998f, z);
             float southHorizon = Mathf.InverseLerp(95f, 5f, z);
 
+            // Open a wide natural misty valley through the North & South horizon ridges around Main_Highway (X=820)
+            // so the highway never cuts into a dead-end trench/tunnel; both ends fade naturally into overcast fog.
+            float hwValley = SmoothStep(Mathf.Clamp01((Mathf.Abs(x - HighwayX) - 65f) / 110f));
+            northHorizon *= hwValley;
+            southHorizon *= hwValley;
+
             float horizonMask = Mathf.Max(Mathf.Max(eastHorizon, westHorizon), Mathf.Max(northHorizon, southHorizon));
             if (horizonMask > 0f)
             {
@@ -230,17 +470,17 @@ namespace TheBungalow.Editor
                 smooth[i] = sum / count;
             }
 
-            float highwayElev = BaseGroundHeight + 0.4f;
+            float startGroundElev = raw[0];
             for (int i = 0; i < n; i++)
             {
                 RoadSample s = samples[i];
                 float h = smooth[i];
 
-                // Pin start smoothly to highway elevation, and end smoothly to clearing elevation
-                float startPin = 1f - SmoothStep(Mathf.Clamp01(s.T / 0.14f));
+                // Pin hidden eastern start smoothly to natural forest floor elevation, and western end smoothly to clearing elevation
+                float startPin = 1f - SmoothStep(Mathf.Clamp01(s.T / 0.12f));
                 float endPin = SmoothStep(Mathf.Clamp01((s.T - 0.82f) / 0.18f));
 
-                h = Mathf.Lerp(h, highwayElev, startPin);
+                h = Mathf.Lerp(h, startGroundElev, startPin);
                 h = Mathf.Lerp(h, ClearingHeight, endPin);
 
                 s.Elevation = h;
@@ -477,16 +717,17 @@ namespace TheBungalow.Editor
                 wMoss *= (1f - shoulder * 0.8f);
             }
 
-            // Access road under-paint & shoulders
+            // Access road under-paint & shoulders (fading out to pure forest grass at the hidden eastern trailhead T < 0.08)
             RoadSample nearest = GetNearestRoadSample(new Vector2(x, z), roadSamples, out float distToRoad);
             float shoulderW = nearest.Width * 0.5f + 2.2f;
             if (distToRoad < shoulderW)
             {
-                float factor = 1f - Mathf.Clamp01((distToRoad - nearest.Width * 0.35f) / 2.2f);
+                float headFade = SmoothStep(Mathf.Clamp01(nearest.T / 0.08f));
+                float factor = (1f - Mathf.Clamp01((distToRoad - nearest.Width * 0.35f) / 2.2f)) * headFade;
                 if (nearest.T < 0.35f)
                 {
-                    wAsphalt = Mathf.Max(wAsphalt, factor * 0.55f);
-                    wDirt = Mathf.Max(wDirt, factor * 0.45f);
+                    wAsphalt = Mathf.Max(wAsphalt, factor * 0.45f);
+                    wDirt = Mathf.Max(wDirt, factor * 0.55f);
                 }
                 else
                 {
@@ -551,8 +792,10 @@ namespace TheBungalow.Editor
                 Vector2 nextPos = CatmullRom(p0, p1, p2, p3, Mathf.Min(localT + 0.01f, 1f));
                 Vector2 tangent = (nextPos - pos).sqrMagnitude > 1e-6f ? (nextPos - pos).normalized : Vector2.left;
 
-                // Width narrows gradually from 5.6m (paved) -> 3.8m (rough dirt)
-                float width = Mathf.Lerp(5.6f, 3.8f, SmoothStep(t));
+                // Hidden eastern start tapers up organically from 1.9m (overgrown forgotten trailhead) -> 5.0m (old cracked road) -> 3.8m (rough dirt)
+                float headTaper = SmoothStep(Mathf.Clamp01(t / 0.09f));
+                float mainWidth = Mathf.Lerp(5.0f, 3.8f, SmoothStep(t));
+                float width = Mathf.Lerp(1.9f, mainWidth, headTaper);
 
                 result.Add(new RoadSample
                 {
@@ -593,6 +836,190 @@ namespace TheBungalow.Editor
                 }
             }
             return best;
+        }
+
+        /// <summary>
+        /// Opens both North (Z=840..1000) and South (Z=0..140) ends of Main_Highway into a smooth misty valley
+        /// and extends Main_Highway edge-to-edge (Z=0..1000) in-place without touching Bungalow_Exterior or the forest.
+        /// </summary>
+        internal static void OpenHighwayEndsInPlace(TerrainData terrainData)
+        {
+            if (terrainData == null) return;
+
+            List<RoadSample> roadSamples = SampleCatmullRomRoad(GetForestRoadControlPoints(), 170);
+            ComputeSmoothRoadElevations(roadSamples);
+
+            // Patch 1: South highway end [X: 620..1000, Z: 0..140]
+            // Patch 2: North highway end [X: 620..1000, Z: 840..1000]
+            UpdateTerrainPatchInPlace(terrainData, roadSamples, 620f, 1000f, 0f, 140f);
+            UpdateTerrainPatchInPlace(terrainData, roadSamples, 620f, 1000f, 840f, 1000f);
+
+            // Reseat tree Y-heights in those two valley patches and clear any trees sitting on the newly extended Z=0..22 / Z=978..1000 asphalt
+            TreeInstance[] existingTrees = terrainData.treeInstances;
+            List<TreeInstance> updatedTrees = new List<TreeInstance>(existingTrees.Length);
+            foreach (TreeInstance ti in existingTrees)
+            {
+                float tx = ti.position.x * WorldSize;
+                float tz = ti.position.z * WorldSize;
+                bool inEndZone = tx >= 618f && (tz <= 142f || tz >= 838f);
+                if (inEndZone)
+                {
+                    if (Mathf.Abs(tx - HighwayX) < 12.0f) continue;
+                    TreeInstance copy = ti;
+                    float newY = terrainData.GetInterpolatedHeight(tx / WorldSize, tz / WorldSize);
+                    copy.position = new Vector3(ti.position.x, newY / TerrainHeight, ti.position.z);
+                    updatedTrees.Add(copy);
+                }
+                else
+                {
+                    updatedTrees.Add(ti);
+                }
+            }
+            terrainData.SetTreeInstances(updatedTrees.ToArray(), false);
+            EditorUtility.SetDirty(terrainData);
+
+            // Rebuild MainHighway.asset spanning Z=0..1000 and update the existing Main_Highway object in-place
+            RebuildMainHighwayMeshInPlace(terrainData);
+        }
+
+        private static void UpdateTerrainPatchInPlace(TerrainData terrainData, List<RoadSample> roadSamples,
+            float minX, float maxX, float minZ, float maxZ)
+        {
+            int hRes = terrainData.heightmapResolution;
+            int hx0 = Mathf.Clamp(Mathf.FloorToInt((minX / WorldSize) * (hRes - 1)), 0, hRes - 1);
+            int hx1 = Mathf.Clamp(Mathf.CeilToInt((maxX / WorldSize) * (hRes - 1)), 0, hRes - 1);
+            int hz0 = Mathf.Clamp(Mathf.FloorToInt((minZ / WorldSize) * (hRes - 1)), 0, hRes - 1);
+            int hz1 = Mathf.Clamp(Mathf.CeilToInt((maxZ / WorldSize) * (hRes - 1)), 0, hRes - 1);
+
+            int hw = hx1 - hx0 + 1;
+            int hh = hz1 - hz0 + 1;
+            float[,] subHeights = new float[hh, hw];
+            for (int dz = 0; dz < hh; dz++)
+            {
+                float wz = ((hz0 + dz) / (float)(hRes - 1)) * WorldSize;
+                for (int dx = 0; dx < hw; dx++)
+                {
+                    float wx = ((hx0 + dx) / (float)(hRes - 1)) * WorldSize;
+                    float h = EvaluateWorldHeight(wx, wz, roadSamples);
+                    subHeights[dz, dx] = Mathf.Clamp01(h / TerrainHeight);
+                }
+            }
+            terrainData.SetHeights(hx0, hz0, subHeights);
+
+            int aRes = terrainData.alphamapResolution;
+            int ax0 = Mathf.Clamp(Mathf.FloorToInt((minX / WorldSize) * (aRes - 1)), 0, aRes - 1);
+            int ax1 = Mathf.Clamp(Mathf.CeilToInt((maxX / WorldSize) * (aRes - 1)), 0, aRes - 1);
+            int az0 = Mathf.Clamp(Mathf.FloorToInt((minZ / WorldSize) * (aRes - 1)), 0, aRes - 1);
+            int az1 = Mathf.Clamp(Mathf.CeilToInt((maxZ / WorldSize) * (aRes - 1)), 0, aRes - 1);
+
+            int aw = ax1 - ax0 + 1;
+            int ah = az1 - az0 + 1;
+            float[,,] subSplat = new float[ah, aw, 4];
+            for (int dz = 0; dz < ah; dz++)
+            {
+                float wz = ((az0 + dz) / (float)(aRes - 1)) * WorldSize;
+                for (int dx = 0; dx < aw; dx++)
+                {
+                    float wx = ((ax0 + dx) / (float)(aRes - 1)) * WorldSize;
+                    float steep = terrainData.GetSteepness(wx / WorldSize, wz / WorldSize);
+                    EvaluateSplatWeights(wx, wz, steep, roadSamples,
+                        out float wGrass, out float wDirt, out float wMoss, out float wAsphalt);
+                    subSplat[dz, dx, 0] = wGrass;
+                    subSplat[dz, dx, 1] = wDirt;
+                    subSplat[dz, dx, 2] = wMoss;
+                    subSplat[dz, dx, 3] = wAsphalt;
+                }
+            }
+            terrainData.SetAlphamaps(ax0, az0, subSplat);
+
+            // Clear 3D grass from the newly extended asphalt strip (Z=0..25 and Z=975..1000) & regrow gently along shoulders
+            int dRes = terrainData.detailResolution;
+            int protoCount = terrainData.detailPrototypes.Length;
+            if (dRes > 0 && protoCount > 0)
+            {
+                int dx0 = Mathf.Clamp(Mathf.FloorToInt(((HighwayX - 18f) / WorldSize) * (dRes - 1)), 0, dRes - 1);
+                int dx1 = Mathf.Clamp(Mathf.CeilToInt(((HighwayX + 18f) / WorldSize) * (dRes - 1)), 0, dRes - 1);
+                int dz0 = Mathf.Clamp(Mathf.FloorToInt((minZ / WorldSize) * (dRes - 1)), 0, dRes - 1);
+                int dz1 = Mathf.Clamp(Mathf.CeilToInt((maxZ / WorldSize) * (dRes - 1)), 0, dRes - 1);
+
+                int dw = dx1 - dx0 + 1;
+                int dh = dz1 - dz0 + 1;
+                for (int p = 0; p < protoCount; p++)
+                {
+                    int[,] layer = terrainData.GetDetailLayer(dx0, dz0, dw, dh, p);
+                    int rows = layer.GetLength(0);
+                    int cols = layer.GetLength(1);
+                    for (int dz = 0; dz < rows; dz++)
+                    {
+                        for (int dx = 0; dx < cols; dx++)
+                        {
+                            float wx = ((dx0 + dx) / (float)(dRes - 1)) * WorldSize;
+                            if (Mathf.Abs(wx - HighwayX) < 5.3f)
+                            {
+                                layer[dz, dx] = 0;
+                            }
+                        }
+                    }
+                    terrainData.SetDetailLayer(dx0, dz0, p, layer);
+                }
+            }
+        }
+
+        private static void RebuildMainHighwayMeshInPlace(TerrainData terrainData)
+        {
+            const int segments = 160;
+            List<Vector3> verts = new List<Vector3>();
+            List<Vector2> uvs = new List<Vector2>();
+            List<int> tris = new List<int>();
+
+            float halfW = HighwayWidth * 0.5f;
+            float length = HighwayEndZ - HighwayStartZ;
+
+            for (int i = 0; i <= segments; i++)
+            {
+                float t = i / (float)segments;
+                float z = Mathf.Lerp(HighwayStartZ, HighwayEndZ, t);
+
+                float yLeft = terrainData.GetInterpolatedHeight((HighwayX - halfW) / WorldSize, z / WorldSize) + 0.045f;
+                float yRight = terrainData.GetInterpolatedHeight((HighwayX + halfW) / WorldSize, z / WorldSize) + 0.045f;
+
+                verts.Add(new Vector3(HighwayX - halfW, yLeft, z));
+                verts.Add(new Vector3(HighwayX + halfW, yRight, z));
+
+                uvs.Add(new Vector2(0f, t * (length / 12f)));
+                uvs.Add(new Vector2(1f, t * (length / 12f)));
+
+                if (i < segments)
+                {
+                    int idx = i * 2;
+                    tris.Add(idx); tris.Add(idx + 2); tris.Add(idx + 1);
+                    tris.Add(idx + 1); tris.Add(idx + 2); tris.Add(idx + 3);
+                }
+            }
+
+            Mesh mesh = new Mesh { name = "MainHighway" };
+            mesh.SetVertices(verts);
+            mesh.SetUVs(0, uvs);
+            mesh.SetTriangles(tris, 0);
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+
+            string meshPath = $"{OutputRoot}/Meshes/MainHighway.asset";
+            SaveMeshAsset(mesh, meshPath);
+
+            GameObject hwGo = GameObject.Find("Main_Highway");
+            if (hwGo != null)
+            {
+                Mesh savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(meshPath);
+                MeshFilter mf = hwGo.GetComponent<MeshFilter>();
+                if (mf != null) mf.sharedMesh = savedMesh;
+                MeshCollider mc = hwGo.GetComponent<MeshCollider>();
+                if (mc != null)
+                {
+                    mc.sharedMesh = null;
+                    mc.sharedMesh = savedMesh;
+                }
+            }
         }
 
         private static void CreateHighwayMesh(Transform parent, TerrainData terrainData, Material mat)
@@ -669,7 +1096,9 @@ namespace TheBungalow.Editor
                 float yCenter = terrainData.GetInterpolatedHeight(centerPos.x / WorldSize, centerPos.y / WorldSize) + 0.045f;
                 float yRight = terrainData.GetInterpolatedHeight(rightPos.x / WorldSize, rightPos.y / WorldSize) + 0.03f;
 
-                float sink = Mathf.SmoothStep(0f, 0.02f, Mathf.InverseLerp(0.80f, 1f, s.T));
+                float startSink = Mathf.SmoothStep(0.055f, 0f, Mathf.Clamp01(s.T / 0.06f));
+                float endSink = Mathf.SmoothStep(0f, 0.02f, Mathf.InverseLerp(0.80f, 1f, s.T));
+                float sink = startSink + endSink;
 
                 verts.Add(new Vector3(leftPos.x, yLeft - sink, leftPos.y));
                 verts.Add(new Vector3(centerPos.x, yCenter - sink, centerPos.y));
@@ -716,8 +1145,13 @@ namespace TheBungalow.Editor
             Mesh existing = AssetDatabase.LoadAssetAtPath<Mesh>(path);
             if (existing != null)
             {
+                existing.Clear();
                 existing.name = mesh.name;
-                EditorUtility.CopySerialized(mesh, existing);
+                existing.SetVertices(mesh.vertices);
+                existing.SetUVs(0, mesh.uv);
+                existing.SetTriangles(mesh.triangles, 0);
+                existing.RecalculateNormals();
+                existing.RecalculateBounds();
                 EditorUtility.SetDirty(existing);
             }
             else
@@ -812,21 +1246,22 @@ namespace TheBungalow.Editor
                     Color dirt = dPix[tileIdx] * 0.84f;
                     Color moss = mPix[tileIdx] * 0.78f;
 
-                    // Gradual transition: paved (0..0.30) -> cracked pavement (0.30..0.68) -> rough dirt (0.68..1.0)
-                    float dirtBlend = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.26f, 0.76f, v));
+                    // Overgrown forgotten forest start (0..0.12) -> old cracked pavement (0.12..0.62) -> rough dirt road (0.62..1.0)
+                    float dirtBlend = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.18f, 0.72f, v));
+                    float startOvergrowth = 1f - Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(v / 0.14f));
                     float crackNoise = Mathf.PerlinNoise(u * 14f + 3f, v * 52f + 11f);
-                    if (v > 0.20f && v < 0.78f && crackNoise > 0.58f)
+                    if (v > 0.08f && v < 0.78f && crackNoise > 0.54f)
                     {
-                        dirtBlend = Mathf.Max(dirtBlend, Mathf.InverseLerp(0.58f, 0.75f, crackNoise));
+                        dirtBlend = Mathf.Max(dirtBlend, Mathf.InverseLerp(0.54f, 0.72f, crackNoise));
                     }
 
-                    Color col = Color.Lerp(asphalt, dirt, dirtBlend);
+                    Color col = Color.Lerp(asphalt, dirt, Mathf.Max(dirtBlend, startOvergrowth * 0.45f));
 
-                    // Wheel tracks vs center/edge moss encroachment in the neglected section
-                    float centerGrass = Mathf.Exp(-Mathf.Pow((u - 0.5f) * 8f, 2f)) * Mathf.InverseLerp(0.50f, 0.95f, v) * 0.45f;
+                    // Wheel tracks vs center/edge moss encroachment (extra heavy moss & weeds over the forgotten hidden trailhead!)
+                    float centerGrass = Mathf.Exp(-Mathf.Pow((u - 0.5f) * 8f, 2f)) * Mathf.InverseLerp(0.45f, 0.95f, v) * 0.45f;
                     float edgeDist = Mathf.Abs(u - 0.5f) * 2f;
-                    float edgeMoss = Mathf.Clamp01((edgeDist - 0.52f) * 2.1f) * Mathf.InverseLerp(0.15f, 0.85f, v);
-                    col = Color.Lerp(col, moss, Mathf.Clamp01(edgeMoss * 0.85f + centerGrass));
+                    float edgeMoss = Mathf.Clamp01((edgeDist - 0.48f) * 2.1f) * Mathf.Max(startOvergrowth, Mathf.InverseLerp(0.10f, 0.85f, v));
+                    col = Color.Lerp(col, moss, Mathf.Clamp01(edgeMoss * 0.88f + centerGrass + startOvergrowth * 0.65f));
                     col.a = 1f;
 
                     outPix[y * w + x] = col;
