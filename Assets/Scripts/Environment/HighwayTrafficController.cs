@@ -60,8 +60,31 @@ namespace TheBungalow.Environment
 
         private void Start()
         {
-            terrain = FindAnyObjectByType<Terrain>();
+            // Pick the exact Terrain whose world X/Z bounds contain Main_Highway (so multi-terrain scenes
+            // like East_Forest_Expansion_Terrain never cause cars to sample the wrong terrain and fly!)
+            terrain = FindHighwayTerrain();
             spawnTimer = Mathf.Max(0.5f, initialSpawnDelay);
+        }
+
+        private Terrain FindHighwayTerrain()
+        {
+            float midZ = (startZ + endZ) * 0.5f;
+            Terrain[] all = Terrain.activeTerrains;
+            if (all != null)
+            {
+                foreach (Terrain t in all)
+                {
+                    if (t == null || t.terrainData == null) continue;
+                    Vector3 p = t.transform.position;
+                    Vector3 s = t.terrainData.size;
+                    if (highwayCenterX >= p.x && highwayCenterX <= p.x + s.x &&
+                        midZ >= p.z && midZ <= p.z + s.z)
+                    {
+                        return t;
+                    }
+                }
+            }
+            return FindAnyObjectByType<Terrain>();
         }
 
         private void Update()
